@@ -35,7 +35,12 @@ impl WebFilePicker {
             .dyn_into::<HtmlInputElement>()?;
         input.set_type("file");
         input.set_multiple(true);
-        input.set_accept(".M,.M2,.MZ,.PPC,.PPS,.PZI,.PVI,.P86");
+        let accept: Vec<String> = crate::SONG_EXTENSIONS
+            .iter()
+            .chain(&["PPC", "PPS", "PZI", "PVI", "P86"])
+            .map(|extension| format!(".{extension}"))
+            .collect();
+        input.set_accept(&accept.join(","));
         input.style().set_property("display", "none")?;
         body.append_child(&input)?;
 

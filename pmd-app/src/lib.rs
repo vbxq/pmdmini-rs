@@ -422,6 +422,13 @@ impl PmdApp {
         self.reset_audio();
         match result {
             Ok(bundle) => {
+                let bundle = match self.web_bundle.take() {
+                    Some(mut loaded) => {
+                        loaded.absorb(bundle);
+                        loaded
+                    }
+                    None => bundle,
+                };
                 let file_count = bundle.file_count();
                 let main_name = bundle.main_name().to_owned();
                 let main_size = bundle.main_bytes().len();
@@ -458,14 +465,12 @@ impl PmdApp {
                     }
                     Err(error) => {
                         self.loaded_name = None;
-                        self.web_bundle = None;
+                        self.web_bundle = Some(bundle);
                         self.status = format!("PMD load failed for {main_name}: {error:?}");
                     }
                 }
             }
             Err(error) => {
-                self.loaded_name = None;
-                self.web_bundle = None;
                 self.status = format!("Browser file bundle failed: {error}");
             }
         }
@@ -473,11 +478,13 @@ impl PmdApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_file(&mut self) {
-        self.cancel_native_load();
-        self.playing = false;
-        self.reset_audio();
-
-        let mut dialog = rfd::FileDialog::new().add_filter("PMD music", &["M", "M2", "MZ"]);
+        let patterns: Vec<String> = SONG_EXTENSIONS
+            .iter()
+            .flat_map(|extension| [extension.to_string(), extension.to_ascii_lowercase()])
+            .collect();
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("PMD music", &patterns)
+            .add_filter("All files", &["*"]);
         if let Some(directory) = self.settings.last_directory.as_ref() {
             dialog = dialog.set_directory(directory);
         }
@@ -518,13 +525,17 @@ impl PmdApp {
         {
             self.settings.last_directory = Some(directory.to_owned());
         }
-        let start = self.playlist.len();
         let added = self.playlist.extend(&expanded);
         self.settings.playlist = self.playlist.paths();
         self.settings.save();
         self.status = format!("Added {added} file(s)");
-        if added > 0 {
-            self.play_index(start.min(self.playlist.len() - 1));
+        if let Some(index) = self
+            .playlist
+            .entries()
+            .iter()
+            .position(|entry| entry.path == expanded[0])
+        {
+            self.play_index(index);
         }
     }
 
@@ -554,7 +565,7 @@ impl PmdApp {
         self.loaded_name = Some(name);
         self.loop_length = None;
         self.last_loops = 0;
-        self.fade = None;
+        self.cancel_fade();
         self.scope_history.clear();
         self.scope_scratch.clear();
         self.publish_telemetry_with_status(snapshots, 0, playback_status);
@@ -579,7 +590,7 @@ impl PmdApp {
         self.loaded_name = None;
         self.metadata = Metadata::default();
         self.files = MemoryFiles::default();
-        self.fade = None;
+        self.cancel_fade();
         self.loop_length = None;
         self.last_loops = 0;
         self.scope_history.clear();
@@ -727,7 +738,18 @@ impl PmdApp {
     fn apply_transport(&mut self, action: TransportAction) {
         match action {
             TransportAction::Play => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.loaded_name.is_none()
+                    && self.native_load.is_none()
+                    && !self.playlist.is_empty()
+                {
+                    self.play_index(self.playlist.playing().unwrap_or(self.playlist.cursor()));
+                    return;
+                }
                 if self.loaded_name.is_some() {
+                    if !self.playing && self.song_finished() {
+                        self.reset_position();
+                    }
                     self.playing = true;
                     self.status = String::from("Playing");
                     #[cfg(not(target_arch = "wasm32"))]
@@ -746,6 +768,7 @@ impl PmdApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.cancel_native_load();
                 self.playing = false;
+                self.cancel_fade();
                 self.status = String::from("Stopped at the start of the song");
                 self.reset_position();
             }
@@ -1142,7 +1165,7 @@ impl PmdApp {
         #[cfg(target_arch = "wasm32")]
         if self.load_entry(&entry.path) {
             self.playlist.set_playing(index);
-            self.fade = None;
+            self.cancel_fade();
             self.apply_transport(TransportAction::Play);
         } else {
             self.playlist.remove(index);
@@ -1161,13 +1184,24 @@ impl PmdApp {
         }
     }
 
-    fn update_fade(&mut self) {
+    fn cancel_fade(&mut self) {
+        if self.fade.take().is_some() {
+            self.volume = self.settings.volume;
+            self.set_audio_volume();
+        }
+    }
+
+    fn song_finished(&self) -> bool {
         let status = self.telemetry_frame.status;
         let reached = match self.settings.loop_count {
             Some(limit) => status.loops_completed >= limit,
             None => false,
         };
-        if (reached || status.ended) && self.playing && self.fade.is_none() {
+        reached || status.ended
+    }
+
+    fn update_fade(&mut self) {
+        if self.song_finished() && self.playing && self.fade.is_none() {
             self.fade = Some(FADE_SECONDS);
         }
         let Some(remaining) = self.fade else {
@@ -1300,7 +1334,7 @@ impl PmdApp {
                     self.playlist.set_playing(index);
                 }
                 if job.autoplay {
-                    self.fade = None;
+                    self.cancel_fade();
                     self.apply_transport(TransportAction::Play);
                 }
             }
@@ -1476,15 +1510,21 @@ impl eframe::App for PmdApp {
     }
 }
 
+pub const SONG_EXTENSIONS: [&str; 6] = ["M", "M2", "MZ", "M26", "M86", "MP"];
+
+pub fn song_extension_rank(name: &str) -> Option<usize> {
+    let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let (_, extension) = basename.rsplit_once('.')?;
+    SONG_EXTENSIONS
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(extension))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_song_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| {
-            let extension = extension.to_ascii_uppercase();
-            matches!(extension.as_str(), "M" | "M2" | "MZ")
-        })
-        .unwrap_or(false)
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| song_extension_rank(name).is_some())
 }
 
 pub fn format_position(samples: u64, sample_rate: u32) -> String {

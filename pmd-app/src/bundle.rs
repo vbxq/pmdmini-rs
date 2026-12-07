@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use pmd_core::FileProvider;
 
+use crate::song_extension_rank;
+
 #[derive(Debug)]
 pub struct MemoryBundle {
     files: HashMap<String, Vec<u8>>,
@@ -26,10 +28,10 @@ impl MemoryBundle {
             }
             stored.entry(key.clone()).or_insert(bytes);
 
-            if let Some(priority) = main_priority(&key) {
+            if let Some(priority) = song_extension_rank(&key) {
                 let replace = main
                     .as_ref()
-                    .map(|candidate: &(u8, String, String)| priority < candidate.0)
+                    .map(|candidate: &(usize, String, String)| priority < candidate.0)
                     .unwrap_or(true);
                 if replace {
                     main = Some((priority, key, name));
@@ -38,9 +40,7 @@ impl MemoryBundle {
         }
 
         let Some((_, main_key, main_name)) = main else {
-            return Err(String::from(
-                "the selected bundle contains no .M, .M2, or .MZ main file",
-            ));
+            return Err(String::from("the selected files contain no PMD song"));
         };
 
         Ok(Self {
@@ -69,7 +69,7 @@ impl MemoryBundle {
         let mut names: Vec<String> = self
             .files
             .keys()
-            .filter(|name| main_priority(name).is_some())
+            .filter(|name| song_extension_rank(name).is_some())
             .cloned()
             .collect();
         names.sort();
@@ -78,12 +78,19 @@ impl MemoryBundle {
 
     pub fn select_main(&mut self, name: &str) -> bool {
         let key = normalize_name(name);
-        if main_priority(&key).is_none() || !self.files.contains_key(&key) {
+        if song_extension_rank(&key).is_none() || !self.files.contains_key(&key) {
             return false;
         }
         self.main_name.clone_from(&key);
         self.main_key = key;
         true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn absorb(&mut self, newer: Self) {
+        self.files.extend(newer.files);
+        self.main_key = newer.main_key;
+        self.main_name = newer.main_name;
     }
 }
 
@@ -98,15 +105,6 @@ fn normalize_name(name: &str) -> String {
         .next()
         .unwrap_or(name)
         .to_ascii_uppercase()
-}
-
-fn main_priority(name: &str) -> Option<u8> {
-    match name.rsplit_once('.')?.1 {
-        "M" => Some(0),
-        "M2" => Some(1),
-        "MZ" => Some(2),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -167,6 +165,6 @@ mod tests {
     fn missing_main_file_is_rejected() {
         let error = MemoryBundle::from_named_bytes([(String::from("BANK.PPC"), vec![1])])
             .expect_err("a companion alone is not a song");
-        assert!(error.contains("no .M"));
+        assert!(error.contains("no PMD song"));
     }
 }

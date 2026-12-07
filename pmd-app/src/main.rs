@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![windows_subsystem = "windows"]
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
